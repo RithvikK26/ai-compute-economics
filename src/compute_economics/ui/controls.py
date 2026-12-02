@@ -5,7 +5,12 @@ from pydantic import ValidationError
 
 from compute_economics.ui.presentation import B300_LIMITATION
 from compute_economics.ui.presentation import label as human_label
-from compute_economics.ui.service import PRESETS, candidate, compute_bytes, compute_preset
+from compute_economics.ui.service import (
+    PRESETS,
+    candidate,
+    compute_bytes,
+    compute_preset,
+)
 
 
 def error_message(exc):
@@ -18,14 +23,16 @@ def error_message(exc):
 
 
 def publish(bundle):
+    previous = st.session_state.get("revision", 0)
+    st.session_state.pop(f"financing:{previous}", None)
     st.session_state["completed"] = bundle
-    st.session_state["revision"] = st.session_state.get("revision", 0) + 1
+    st.session_state["revision"] = previous + 1
     st.session_state.pop("input_error", None)
 
 
 def submit(payload):
     try:
-        with st.spinner("Evaluating fixed policies, frontiers and evidence…"):
+        with st.spinner("Updating sourcing results…"):
             result = compute_bytes(payload)
         publish(result)
         return True
@@ -53,8 +60,8 @@ def number(field, label, base, updates, optional=False):
             label,
             value=value,
             key=key,
-            step=1 if type(value) is int else 0.01,
-            format=None if type(value) is int else "%0.4f",
+            step=1 if type(value) is int else 0.05,
+            format=None if type(value) is int else "%0.2f",
         )
 
 
@@ -62,13 +69,23 @@ def sidebar(bundle):
     base = bundle.run
     updates = {}
     with st.sidebar:
-        st.markdown("### Scenario workspace")
-        preset = st.selectbox("Scenario preset", list(PRESETS), key="preset")
+        st.markdown("### Scenario")
+        preset = st.selectbox(
+            "Scenario preset",
+            [*PRESETS, "Strong demand"],
+            key="preset",
+            format_func={
+                "Stable demand": "Stable demand (historical)",
+                "Demand disappointment": "Weak demand (historical)",
+                "Delayed capacity": "Delayed deployment (historical)",
+                "Strong demand": "Strong demand (illustrative)",
+            }.get,
+        )
         if st.button("Load preset", key="load_preset", width="stretch"):
             with st.spinner("Loading and evaluating preset…"):
                 publish(compute_preset(preset))
             st.rerun()
-        st.caption("Loading a preset resets the controls. Results update after you submit changes.")
+        st.caption("Loading a preset replaces your edits and restores its original pricing.")
         with st.form("scenario_controls"):
             rev = st.session_state.get("revision", 0)
             config = st.selectbox(
@@ -80,31 +97,27 @@ def sidebar(bundle):
                 ),
                 key=f"configuration:{rev}",
             )
-            model = st.selectbox(
-                "Workload",
-                ["gpt-oss-120b", "llama2-70b-99.9"],
-                index=["gpt-oss-120b", "llama2-70b-99.9"].index(base.workload.model),
-                key=f"workload:{rev}",
-                help="MLPerf v6.1 Offline only. Changing hardware never rescales synthetic demand.",
-            )
+            with st.expander("Hardware and capacity"):
+                model = st.selectbox(
+                    "Workload",
+                    ["gpt-oss-120b", "llama2-70b-99.9"],
+                    index=["gpt-oss-120b", "llama2-70b-99.9"].index(base.workload.model),
+                    key=f"workload:{rev}",
+                    help="MLPerf v6.1 Offline only. Changing hardware never rescales synthetic demand.",
+                )
             number("horizon_months", "Horizon (calendar months)", base, updates)
-            number("demand_multiplier", "Demand multiplier (×)", base, updates)
-            number("max_od_nodes", "Maximum rental nodes", base, updates, optional=True)
-            if (
-                updates.get("max_od_nodes") is not None
-                and isinstance(updates["max_od_nodes"], float)
-                and updates["max_od_nodes"].is_integer()
-            ):
-                updates["max_od_nodes"] = int(updates["max_od_nodes"])
-            number("max_fleet_nodes", "Fleet search bound (nodes)", base, updates)
+            number("demand_multiplier", "Expected demand (× base case)", base, updates)
             number(
                 "upfront_cash_limit_usd",
-                "Upfront cash limit (USD; blank = no constraint)",
+                "Available upfront cash ($, optional)",
                 base,
                 updates,
                 optional=True,
             )
-            with st.expander("Performance and service assumptions"):
+            apply = st.form_submit_button("Update results", type="primary", width="stretch")
+            with st.expander("Advanced performance and billing"):
+                number("max_od_nodes", "Maximum rental nodes", base, updates, optional=True)
+                number("max_fleet_nodes", "Maximum fleet size to evaluate", base, updates)
                 for f, label in [
                     ("transfer_fraction", "Baseline throughput transfer (0–1)"),
                     ("od_transfer_fraction", "Rental throughput transfer (0–1)"),
@@ -116,26 +129,33 @@ def sidebar(bundle):
                     ("startup_hours", "Paid startup (hours/node/block)"),
                 ]:
                     number(f, label, base, updates)
-            with st.expander("B300 price assumption"):
+            with st.expander("Custom B300 rental quote"):
                 st.caption(
                     B300_LIMITATION + " Enter a price and rationale to test an explicit assumption."
                 )
                 price = st.text_input(
-                    "Assumed B300 price (USD/node-hour)",
-                    value=str(base.od_price_usd)
-                    if base.configuration_id == "cw-b300-8" and base.od_price_usd is not None
-                    else "",
+                    "Assumed B300 rental price ($ per server-hour)",
+                    placeholder="Leave blank to keep the selected pricing basis",
                     key=f"b300price:{rev}",
                 )
-                reason = st.text_input("Price assumption rationale", key=f"b300reason:{rev}")
-            apply = st.form_submit_button("Run scenario", type="primary", width="stretch")
+                reason = st.text_input(
+                    "Price assumption rationale",
+                    placeholder="Leave blank to keep the rationale for an unchanged price",
+                    key=f"b300reason:{rev}",
+                )
         if apply:
             try:
-                if config == "cw-b300-8":
-                    updates["od_price_usd"] = float(price) if price.strip() else None
-                elif base.configuration_id != "cw-b200-8":
-                    updates["od_price_usd"] = next(
-                        e.value for e in base.evidence if e.input_id == "od_price_usd"
+                rental_limit = updates["max_od_nodes"]
+                if isinstance(rental_limit, float) and rental_limit.is_integer():
+                    updates["max_od_nodes"] = int(rental_limit)
+                market_active = bool(base.comparison_filters.get("market_price"))
+                if config == "cw-b300-8" and price.strip():
+                    updates["od_price_usd"] = float(price)
+                elif not market_active and config != base.configuration_id:
+                    updates["od_price_usd"] = (
+                        next(e.value for e in base.evidence if e.input_id == "od_price_usd")
+                        if config == "cw-b200-8"
+                        else None
                     )
                 if submit(candidate(base, updates, config, model, reason)):
                     st.rerun()
@@ -158,7 +178,7 @@ def sidebar(bundle):
             )
         st.divider()
         st.caption(
-            "Batch inference · whole nodes · USD\n\nHistorical public snapshot + explicit assumptions. No live inventory or production capacity guarantee."
+            "Results reflect the last submitted inputs. Find pricing options, data sources and downloads under Data."
         )
 
 
@@ -175,9 +195,9 @@ def economics_form(bundle):
                 (
                     "Prices and contract",
                     [
-                        ("od_price_usd", "Rental (USD/node-hour)", True),
+                        ("od_price_usd", "On-demand rental ($ per server-hour)", True),
                         ("future_price_multiplier", "Rental price from month 13 (×)", False),
-                        ("commit_price_usd", "Commitment (USD/node-hour)", True),
+                        ("commit_price_usd", "Reserved capacity ($ per server-hour)", True),
                         ("commit_term_months", "Contract term (months; must match horizon)", False),
                         ("commit_setup_usd", "Setup (USD/committed node)", False),
                         ("prepaid_fraction", "Prepaid fraction (0–1)", False),
@@ -236,7 +256,9 @@ def economics_form(bundle):
                 "All-in colocation requires separate electricity, demand and space charges to be zero. Contract term must equal horizon. The engine excludes incompatible policies and rejects double charging."
             )
             reason = st.text_input(
-                "B300 price rationale (when applicable)", key="economic_b300_reason"
+                "B300 price rationale (when applicable)",
+                placeholder="Leave blank to keep the rationale for an unchanged price",
+                key=f"economic_b300_reason:{st.session_state.get('revision', 0)}",
             )
             apply = st.form_submit_button("Apply economic assumptions", type="primary")
         if apply:

@@ -60,7 +60,7 @@ def compare_policies(results: list[PolicyResult], constraints: dict | None = Non
         else "No modeled policy meets demand",
         "savings_vs_od_usd": {
             r.policy_id: baseline.pv_cost_usd - r.pv_cost_usd
-            if baseline and r in feasible
+            if baseline and r.status == "conditional" and r.pv_cost_usd is not None
             else None
             for r in results
         },
@@ -69,17 +69,26 @@ def compare_policies(results: list[PolicyResult], constraints: dict | None = Non
 
 
 def evaluate_all(
-    run: RunInput, demand: DemandTable | None = None, *, detailed: bool = False
+    run: RunInput,
+    demand: DemandTable | None = None,
+    *,
+    detailed: bool = False,
+    include_components: bool = True,
 ) -> tuple[list[PolicyResult], dict]:
     demand = demand if demand is not None else build_demand(run)
     report = validate_run(run)
     results = []
     for policy in enumerate_policies(run):
-        if report.errors or policy.family in report.policy_exclusions:
-            result = evaluate_policy(run, policy, demand, detailed=detailed)
-        else:
-            result = evaluate_policy(run, policy, demand, detailed=detailed, validated=True)
-        results.append(result)
+        results.append(
+            evaluate_policy(
+                run,
+                policy,
+                demand,
+                detailed=detailed,
+                validated=not report.errors and policy.family not in report.policy_exclusions,
+                include_components=include_components,
+            )
+        )
     comparison = compare_policies(results, {"max_fleet_nodes": run.max_fleet_nodes})
     comparison["warnings"] = report.warnings + comparison["warnings"]
     return results, comparison
@@ -91,7 +100,7 @@ def evaluate_stress(
     paths = {}
     for name, demand in named_paths.items():
         fixed = evaluate_policy(run, fixed_policy, demand, detailed=False)
-        _, optimum = evaluate_all(run, demand)
+        _, optimum = evaluate_all(run, demand, include_components=False)
         feasible = fixed.status == "conditional"
         paths[name] = {
             "fixed_policy_id": fixed.policy_id,
@@ -117,7 +126,7 @@ def evaluate_stress(
 
 
 def _point(run, demand, axis_value, selected):
-    results, comparison = evaluate_all(run, demand)
+    results, comparison = evaluate_all(run, demand, include_components=False)
     fixed = (
         next((r for r in results if r.policy_id == selected.policy_id), None) if selected else None
     )
@@ -289,7 +298,9 @@ def sensitivities(run: RunInput, demand: DemandTable, selected: Policy | None) -
     }
 
 
-def decision_analysis(run: RunInput, *, include_surface: bool = True) -> dict:
+def decision_analysis(
+    run: RunInput, *, include_surface: bool = True, headline_only: bool = False
+) -> dict:
     demand = build_demand(run)
     results, comparison = evaluate_all(run, demand)
     planning_comparison = comparison
@@ -310,6 +321,14 @@ def decision_analysis(run: RunInput, *, include_surface: bool = True) -> dict:
         ),
         None,
     )
+    summary = {
+        "comparison": comparison,
+        "planning_comparison": planning_comparison,
+        "selected_policy_id": selected.policy_id if selected else None,
+        "policies": [r.model_dump() for r in results],
+    }
+    if headline_only:
+        return summary
     stress = (
         evaluate_stress(
             run,
@@ -337,13 +356,22 @@ def decision_analysis(run: RunInput, *, include_surface: bool = True) -> dict:
         extra["demand_disappointment"] = evaluate_stress(
             run, selected, {"from_month_7": disappoint}
         )
-        adverse = with_inputs(run, future_price_multiplier=0.8, residual_usd=0.0)
+        adverse = with_inputs(
+            run, future_price_multiplier=min(run.future_price_multiplier, 0.8), residual_usd=0.0
+        )
         extra["obsolescence_stress"] = evaluate_stress(
             adverse, selected, {"lower_future_rental_and_zero_residual": demand}
         )
-        delayed = with_inputs(run, delay_months=min(6, run.horizon_months), max_od_nodes=4)
+        rental_limit = (
+            run.max_od_nodes if run.max_od_nodes is not None else run.assumed_max_od_nodes
+        )
+        delayed = with_inputs(
+            adverse,
+            delay_months=max(run.delay_months, min(6, run.horizon_months)),
+            max_od_nodes=min(rental_limit, 4) if rental_limit is not None else None,
+        )
         extra["combined_adverse"] = evaluate_stress(
-            with_inputs(delayed, future_price_multiplier=0.8, residual_usd=0.0),
+            delayed,
             selected,
             {"delay_limited_overflow_lower_rent_and_zero_residual": demand},
         )
@@ -377,9 +405,13 @@ def decision_analysis(run: RunInput, *, include_surface: bool = True) -> dict:
     }
     surface = []
     if include_surface and run.node_acquisition_usd is not None:
-        for dmult, cmult in product(np.linspace(0.25, 2.0, 20), np.linspace(0.75, 1.25, 20)):
-            r = with_inputs(run, node_acquisition_usd=run.node_acquisition_usd * float(cmult))
-            _, c = evaluate_all(r, demand.scaled(float(dmult)))
+        grid_demands = [(float(x), demand.scaled(float(x))) for x in np.linspace(0.25, 2.0, 20)]
+        grid_prices = [
+            (float(x), with_inputs(run, node_acquisition_usd=run.node_acquisition_usd * float(x)))
+            for x in np.linspace(0.75, 1.25, 20)
+        ]
+        for (dmult, test_demand), (cmult, r) in product(grid_demands, grid_prices):
+            _, c = evaluate_all(r, test_demand, include_components=False)
             surface.append(
                 {
                     "demand_multiplier": float(dmult),
@@ -392,10 +424,7 @@ def decision_analysis(run: RunInput, *, include_surface: bool = True) -> dict:
                 }
             )
     return {
-        "comparison": comparison,
-        "planning_comparison": planning_comparison,
-        "selected_policy_id": selected.policy_id if selected else None,
-        "policies": [r.model_dump() for r in results],
+        **summary,
         "fixed_policy_demand_stress": stress,
         "named_stresses": extra,
         "frontier": frontier,

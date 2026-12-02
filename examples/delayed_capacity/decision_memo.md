@@ -19,7 +19,7 @@ Current lowest modeled present-value cost: **$7,315,434** across 26 feasible pol
 | gpt-oss-120b / v6.1 Offline | B300 × 8 GPUs | 112,840.0 | Primary |
 | llama2-70b-99.9 / v6.1 Offline | B300 × 8 GPUs | 115,530.0 | Secondary historical validation |
 
-These are published system benchmarks with distinct workload quality requirements. B300 lacks a rental price; no financial ranking or cloud/owned equivalence is inferred from this table.
+These are published system benchmarks with distinct workload quality requirements. The September 27, 2026 snapshot has no B300 rental price. The table establishes benchmark performance only.
 
 **demand** — Crossings found.
 Tested range: 0.25 to 2; K is reoptimized at each point.
@@ -156,7 +156,7 @@ Monthly cash, block capacity, cost-category and annual operating/total cash ledg
 
 - Measured production throughput, wall power and workload quality on the exact rented/purchased system are unavailable; the transfer factor is assumed.
 - Complete purchase, colocation and commitment quotes, deployment dates and actual inventory are unavailable. Cost and capacity defaults are hypothetical.
-- B300 on-demand price is unavailable (contact sales). Its benchmark is a performance reference, not an eligible zero-priced alternative.
+- B300 on-demand price is missing from the September 27, 2026 snapshot (contact sales at collection). Its benchmark does not imply a zero-priced offer.
 - B300 memory descriptions differ by configuration/provider; preserve raw values until exact-SKU memory is verified.
 - Real demand distribution, usable life and residual proceeds need validation. No publicly audited matching ownership-versus-rental case validates the full TCO model.
 

@@ -84,6 +84,7 @@ def evaluate_policy(
     *,
     detailed: bool = True,
     validated: bool = False,
+    include_components: bool = True,
 ) -> PolicyResult:
     warnings = []
     if not validated:
@@ -230,6 +231,7 @@ def evaluate_policy(
     block_rows = []
     cost_rows = []
     if detailed:
+        requested = monthly(demand.tokens)
         for p in range(T + 1):
             monthly_rows.append(
                 dict(
@@ -237,7 +239,7 @@ def evaluate_policy(
                     period=p,
                     month="time_zero" if p == 0 else demand.month_labels[p - 1],
                     hours=0.0 if p == 0 else float(H[p - 1]),
-                    demand_tokens=0.0 if p == 0 else float(monthly(demand.tokens)[p - 1]),
+                    demand_tokens=0.0 if p == 0 else float(requested[p - 1]),
                     delivered_tokens=0.0 if p == 0 else float(delivered[p - 1]),
                     unmet_tokens=0.0 if p == 0 else float(unmet[p - 1]),
                     baseline_execution_hours=0.0 if p == 0 else float(baseline_exec[p - 1]),
@@ -313,7 +315,9 @@ def evaluate_policy(
         monthly_ledger=monthly_rows,
         block_ledger=block_rows,
         cost_ledger=cost_rows,
-        category_pv_usd={c: deterministic_dot(v, discount) for c, v in categories.items()},
+        category_pv_usd={c: deterministic_dot(v, discount) for c, v in categories.items()}
+        if include_components
+        else {},
         warnings=warnings,
         source_dependencies=[e.input_id for e in run.evidence],
     )

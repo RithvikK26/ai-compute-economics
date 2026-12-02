@@ -21,6 +21,14 @@ def main():
     socket.create_connection = deny_network
     app = AppTest.from_file(ROOT / "app.py", default_timeout=90).run()
     assert not app.exception
+
+    assert not app.download_button
+    assert any(item.label == "Workload served" for item in app.metric)
+    app.segmented_control(key="view").set_value("Data & Methodology").run()
+    next(item for item in app.toggle if item.label == "Prepare audit downloads").set_value(
+        True
+    ).run()
+    assert not app.exception
     assert len(app.download_button) == 7
     print(
         json.dumps(

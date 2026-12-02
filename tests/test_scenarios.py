@@ -117,3 +117,26 @@ def test_disappointment_preserves_time_zero_selection(run):
     assert all(
         p["fixed_nodes"] == 6 for p in shocked["fixed_policy_demand_stress"]["paths"].values()
     )
+
+
+@pytest.mark.parametrize("max_od_nodes,assumed_max_od_nodes", [(1, None), (None, 1)])
+def test_named_stresses_preserve_stricter_inputs(run, max_od_nodes, assumed_max_od_nodes):
+    base = changed(
+        run,
+        delay_months=9,
+        max_od_nodes=max_od_nodes,
+        assumed_max_od_nodes=assumed_max_od_nodes,
+        future_price_multiplier=0.5,
+        max_fleet_nodes=10,
+    )
+    analysis = decision_analysis(base, include_surface=False)
+    winner = next(
+        p for p in enumerate_policies(base) if p.policy_id == analysis["selected_policy_id"]
+    )
+    expected = evaluate_policy(base, winner, build_demand(base))
+    assert expected.family == "commit"
+    assert expected.billed_rental_gpu_hours > 0
+    for name in ("obsolescence_stress", "combined_adverse"):
+        row = next(iter(analysis["named_stresses"][name]["paths"].values()))
+        assert row["fixed_pv_usd"] == pytest.approx(expected.pv_cost_usd)
+        assert row["scenario_optimum"] == analysis["comparison"]["winner"]

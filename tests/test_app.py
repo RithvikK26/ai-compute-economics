@@ -10,8 +10,10 @@ from io import BytesIO
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from compute_economics.reporting import digest, load_run, safe_text
-from compute_economics.ui.service import DATA, ROOT, compute_bytes
+from compute_economics.reporting import apply_overrides, digest, load_run, render_memo, safe_text
+from compute_economics.scenarios import decision_analysis
+from compute_economics.schemas import RunInput
+from compute_economics.ui.service import DATA, ROOT, candidate, compute_bytes
 
 
 def app():
@@ -54,12 +56,12 @@ def test_required_presets(preset, scenario, winner, selected):
     assert bundle.run.scenario_id == scenario
     assert bundle.analysis["comparison"]["winner"] == winner
     assert bundle.analysis["selected_policy_id"] == selected
-    assert "Under the selected assumptions" in all_text(at)
+    assert len(at.metric) == 3
     if preset == "Demand disappointment":
-        assert "fleet is not resized" in all_text(at)
+        assert "keeps its fleet size" in all_text(at)
 
 
-def test_all_four_views_and_evidence(monkeypatch):
+def test_all_five_views_and_evidence(monkeypatch):
     attempted = []
 
     def deny_network(*args, **kwargs):
@@ -70,49 +72,41 @@ def test_all_four_views_and_evidence(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
     monkeypatch.setattr(socket, "create_connection", deny_network)
     at = app()
-    counts = {}
-    for view in ["Decision", "Economics", "Risk & Capacity", "Evidence & Methodology"]:
-        at.radio(key="view").set_value(view).run(timeout=90)
+    bundle = at.session_state["completed"]
+    assert "_export" not in bundle.__dict__
+    assert "detailed_analysis" not in bundle.__dict__
+    assert any(m.label == "Upfront cash" and m.value == "$2.45M" for m in at.metric)
+    for view in [
+        "Overview",
+        "Compare Costs",
+        "Risk & Scenarios",
+        "Credit & Financing",
+        "Data & Methodology",
+    ]:
+        at.segmented_control(key="view").set_value(view).run(timeout=90)
         assert not at.exception
-        counts[view] = len(at.get("plotly_chart"))
-        assert len(at.download_button) == 7
-    assert not attempted, "All four views must render without network access"
-    assert counts["Decision"] == 2
-    assert counts["Economics"] == 2
-    assert counts["Risk & Capacity"] == 2
-    assert "Observed means published" in all_text(at)
-    assert "Unavailable is null, never zero" in all_text(at)
-    assert "99% of 83.13%" in str(at.session_state["completed"].run.workload.quality)
+        assert not at.download_button
+    assert not attempted
+    assert "detailed_analysis" not in bundle.__dict__
+    assert "_export" not in bundle.__dict__
+    input_by_label(at, "toggle", "Show frozen catalog and technical evidence").set_value(True).run()
     assert any("Artifact SHA-256" in x.value.columns for x in at.dataframe)
-    assert any(
-        "contact sales" in str(x.value).lower() or "Contact sales" in x.value.to_string()
-        for x in at.dataframe
-    )
+    assert "99% of 83.13%" in str(bundle.run.workload.quality)
 
 
 def test_frontier_spec_and_threshold_visibility():
     at = app()
-    text = all_text(at)
-    for label in [
-        "Demand and utilization threshold",
-        "Acquisition and commitment thresholds",
-        "Most influential tested assumption",
-        "Practical tie set",
-        "Key limitation",
-        "Tested reversal",
-    ]:
-        assert label in text
-    charts = at.get("plotly_chart")
-    fig = json.loads(charts[0].proto.spec)
+    at.segmented_control(key="view").set_value("Risk & Scenarios").run()
+    assert "Nearby change" in all_text(at)
+    assert len(at.get("plotly_chart")) >= 2
+    input_by_label(at, "toggle", "Calculate full demand and hardware-cost grid").set_value(
+        True
+    ).run()
+    fig = json.loads(at.get("plotly_chart")[-1].proto.spec)
     heatmap = fig["data"][0]
     assert heatmap["type"] == "heatmap"
-    assert len(heatmap["z"]) == 20 and len(heatmap["z"][0]) == 20
-    assert any(t.get("name") == "Tested fleet boundaries" and t["x"] for t in fig["data"])
-    assert "customdata" in heatmap
-    assert "Demand multiplier" in fig["layout"]["xaxis"]["title"]["text"]
-    assert any(
-        m.label == "Demand-path stability" and m.value == "Varies by scenario" for m in at.metric
-    )
+    assert len(at.session_state["completed"].detailed_analysis["surface"]) == 400
+    assert fig["data"][1]["name"] == "Active inputs"
 
 
 def test_invalid_edit_keeps_previous_result_and_downloads():
@@ -123,19 +117,19 @@ def test_invalid_edit_keeps_previous_result_and_downloads():
     # A widget rerun alone cannot calculate or replace exports.
     at.run()
     assert at.session_state["completed"].envelope["run_hash"] == old_hash
-    click(at, "Run scenario")
+    click(at, "Update results")
     assert any("Benchmark-to-production transfer factor" in e.value for e in at.error)
     assert at.session_state["completed"].envelope["run_hash"] == old_hash
     assert at.session_state["completed"].files["scenario.json"] == before.files["scenario.json"]
     input_by_label(at, "number_input", "Baseline throughput transfer (0–1)").set_value(0.65)
-    click(at, "Run scenario")
+    click(at, "Update results")
     assert not at.error and at.session_state["completed"].envelope["run_hash"] != old_hash
 
 
 def test_missing_b300_price_has_no_fallback():
     at = app()
     input_by_label(at, "selectbox", "Configuration").select("cw-b300-8")
-    click(at, "Run scenario")
+    click(at, "Update results")
     bundle = at.session_state["completed"]
     assert bundle.run.od_price_usd is None
     assert bundle.run.workload.performance_tokens_s == 112840.0
@@ -144,25 +138,26 @@ def test_missing_b300_price_has_no_fallback():
         p["status"] == "unavailable" and p["pv_cost_usd"] is None
         for p in bundle.analysis["policies"]
     )
-    assert "unavailable values are not zero" in all_text(at)
-    assert len(at.download_button) == 7
-    at.radio(key="view").set_value("Economics").run()
+    assert "No strategy meets the service" in all_text(at)
+    assert not at.download_button
+    at.segmented_control(key="view").set_value("Compare Costs").run()
     assert not at.exception
-    assert "Ledger unavailable" in all_text(at)
-    at.radio(key="view").set_value("Risk & Capacity").run()
+    assert "Monthly costs are unavailable" in all_text(at)
+    at.segmented_control(key="view").set_value("Risk & Scenarios").run()
     assert not at.exception
-    assert "Risk and regret are unavailable" in all_text(at)
+    assert "Risk comparisons need a feasible starting strategy" in all_text(at)
 
 
 def test_infeasible_owned_capacity_is_visible():
     at = app()
     at.selectbox(key="preset").select("Delayed capacity")
     click(at, "Load preset")
-    at.radio(key="view").set_value("Risk & Capacity").run()
+    at.segmented_control(key="view").set_value("Risk & Scenarios").run()
     at.selectbox(key="capacity_policy").select("own:6").run()
     assert not at.exception
     assert any(
-        m.label == "Unmet output tokens" and float(m.value.replace(",", "")) > 0 for m in at.metric
+        m.label == "Workload demand not served" and float(m.value.removesuffix("%")) > 0
+        for m in at.metric
     )
     chart = json.loads(at.get("plotly_chart")[0].proto.spec)
     assert any(t["name"] == "Unmet demand" and t["type"] == "scatter" for t in chart["data"])
@@ -170,7 +165,7 @@ def test_infeasible_owned_capacity_is_visible():
 
 def test_economic_controls_validate_without_erasing_result():
     at = app()
-    at.radio(key="view").set_value("Economics").run()
+    at.segmented_control(key="view").set_value("Compare Costs").run()
     before = at.session_state["completed"].envelope["run_hash"]
     input_by_label(at, "number_input", "Whole-node idle power (kW)").set_value(12.0)
     click(at, "Apply economic assumptions")
@@ -188,8 +183,10 @@ def test_economic_controls_validate_without_erasing_result():
 
 def test_download_import_roundtrip_and_bytes(tmp_path):
     at = app()
+    at.segmented_control(key="view").set_value("Data & Methodology").run()
+    input_by_label(at, "toggle", "Prepare audit downloads").set_value(True).run()
     bundle = at.session_state["completed"]
-    assert all(d.proto.url for d in at.download_button)
+    assert len(at.download_button) == 7 and all(d.proto.url for d in at.download_button)
     at.download_button(key="download:scenario.json").click().run()
     assert (
         not at.exception
@@ -233,8 +230,8 @@ def test_two_sessions_are_isolated():
     second = app()
     initial = second.session_state["completed"].envelope["run_hash"]
     assert first.session_state["completed"] is not second.session_state["completed"]
-    input_by_label(first, "number_input", "Demand multiplier (×)").set_value(0.5)
-    click(first, "Run scenario")
+    input_by_label(first, "number_input", "Expected demand (× base case)").set_value(0.5)
+    click(first, "Update results")
     assert first.session_state["completed"].run.demand_multiplier == 0.5
     assert second.session_state["completed"].run.demand_multiplier == 1.0
     second.run()
@@ -248,6 +245,41 @@ def test_two_sessions_are_isolated():
 def test_import_size_rejected_before_computation():
     with pytest.raises(ValueError, match="1 MB"):
         compute_bytes(b" " * 1_000_001)
+
+
+def test_edit_retains_user_measurement_and_labels_it():
+    base, _ = load_run(ROOT / "scenarios/stable_demand.json", DATA)
+    workload = base.workload.model_copy(
+        update={"measurement_kind": "user_measurement", "performance_tokens_s": 55000.0}
+    )
+    base = base.model_copy(update={"workload": workload, "max_fleet_nodes": 1})
+    edited = RunInput.model_validate_json(
+        candidate(base, {"discount_rate_fraction": 0.12}, base.configuration_id, workload.model)
+    )
+    assert edited.workload == workload
+    memo = render_memo(edited, decision_analysis(edited, include_surface=False))
+    assert "User-supplied measurement: 55000.0 output tokens/s" in memo
+    assert "Published reference: 55000.0" not in memo
+
+
+def test_b300_reuses_provenance_for_an_unchanged_price():
+    base, _ = load_run(ROOT / "scenarios/stable_demand.json", DATA)
+    config = "cw-b300-8"
+    priced = RunInput.model_validate_json(
+        candidate(base, {"od_price_usd": 75.0}, config, base.workload.model, "Scenario quote")
+    )
+    edited = RunInput.model_validate_json(
+        candidate(priced, {"demand_multiplier": 0.6}, config, priced.workload.model)
+    )
+    assert edited.override_history == priced.override_history
+    assert edited.od_price_usd == 75.0
+    assert apply_overrides(edited).override_history[:1] == edited.override_history
+    assert not any(
+        e.parent_input_ids in (["od_price_usd"], ["performance_tokens_s"])
+        for e in apply_overrides(edited).override_history
+    )
+    with pytest.raises(ValueError, match="provide a rationale"):
+        candidate(priced, {"od_price_usd": 80.0}, config, priced.workload.model)
 
 
 def test_ui_has_not_changed_frozen_engine_or_source_data():
@@ -270,6 +302,12 @@ def test_ui_has_not_changed_frozen_engine_or_source_data():
             "674d0410e55282fc6422cebfedff34df3b9caef3a1a26e8c7d322fc025bcc624",
         ),
     }
+    # Review fixes preserve every other engine and source artifact byte-for-byte.
+    review_changes = {
+        "src/compute_economics/economics.py": "5578796d7d915db0dfb7a654fcf4f8f7313d21ccffdcda78c1b9ee363305213c",
+        "src/compute_economics/scenarios.py": "51685ce6f739d7ca2dafd59d4aa28607e098ae8378838c1712ac129ef763c282",
+        "src/compute_economics/reporting.py": "5bdd644702402fc36b9222e43e997b4abb14935970f2ddac4d44b8d6c4692cfc",
+    }
     for name, expected in frozen.items():
         if name == approved["file"]:
             expected = approved["approved_sha256"]
@@ -277,7 +315,9 @@ def test_ui_has_not_changed_frozen_engine_or_source_data():
             previous, current = power_changes[name]
             assert expected == previous, name
             expected = current
-        assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == expected, name
+        assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == review_changes.get(
+            name, expected
+        ), name
 
 
 def test_imported_scenario_name_is_escaped_in_display():
@@ -319,7 +359,7 @@ def test_display_tables_preserve_values_and_explain_units(monkeypatch):
     shown = captured[0].iloc[0]
     assert shown["Fixed-capacity utilization"] == "81.7%–85.0%"
     assert shown["Tested interval"] == "0.95–1×"
-    assert shown["Preferred policy before"] == "Own 1 node + overflow"
+    assert shown["Preferred policy before"] == "Own 1 GPU server and rent extra capacity as needed"
     assert "0000000001" not in captured[0].to_string()
 
 
@@ -327,14 +367,69 @@ def test_public_copy_and_display_do_not_change_export_contract():
     at = app()
     bundle = at.session_state["completed"]
     original = dict(bundle.files)
-    assert at.title[0].value == "Rent, commit, or own AI compute?"
+    assert at.title[0].value == "AI Compute Economics"
     assert at.selectbox(key="preset").label == "Scenario preset"
     assert at.file_uploader(key="scenario_upload").proto.max_upload_size_mb == 1
     assert bundle.envelope["run_hash"][:12] not in all_text(at)
-    assert "Key limitation:" in all_text(at)
-    assert "spot pricing is not modeled" in all_text(at)
+    assert "Capital trade-off" in all_text(at)
+    assert "September 27, 2026" in all_text(at)
     assert all("_" not in str(c) for table in at.dataframe for c in table.value.columns)
-    for view in ["Economics", "Risk & Capacity", "Evidence & Methodology"]:
-        at.radio(key="view").set_value(view).run(timeout=90)
+    for view in ["Compare Costs", "Risk & Scenarios", "Data & Methodology"]:
+        at.segmented_control(key="view").set_value(view).run(timeout=90)
         assert not at.exception
         assert at.session_state["completed"].files == original
+
+
+def test_overview_prices_only_change_rental_input_and_update_cost_bars():
+    from compute_economics.ui.common import best_by_family, compact_dollars
+    from compute_economics.ui.service import market_snapshot
+
+    def chart(at):
+        return next(h.proto.body for h in at.get("html") if 'class="cost-compare"' in h.proto.body)
+
+    def assert_costs(at):
+        bundle = at.session_state["completed"]
+        for _, row in best_by_family(bundle.analysis["policies"]):
+            assert row["status"] == "conditional"
+            assert compact_dollars(row["pv_cost_usd"]) in chart(at)
+        return bundle
+
+    at = app()
+    historical = assert_costs(at)
+    historical_chart = chart(at)
+    snapshot, observation = market_snapshot()
+    click(at, "Use latest verified rental price")
+    updated = assert_costs(at)
+    assert chart(at) != historical_chart
+    assert updated.run.od_price_usd == observation["prices"][historical.run.configuration_id]
+    assert updated.run.comparison_filters["market_price"] == snapshot
+    provenance_and_price = {"od_price_usd", "comparison_filters", "override_history"}
+    assert updated.run.model_dump(exclude=provenance_and_price) == historical.run.model_dump(
+        exclude=provenance_and_price
+    )
+    click(at, "Restore September research pricing")
+    assert chart(at) == historical_chart
+    assert at.session_state["completed"].envelope["run_hash"] == historical.envelope["run_hash"]
+
+
+def test_overview_cost_chart_uses_feasible_costs_only(monkeypatch):
+    from compute_economics.ui.decision import cost_comparison
+
+    def policy(family, status, cost, servers):
+        return dict(family=family, policy_id=f"{family}:{servers}", status=status, pv_cost_usd=cost)
+
+    captured = []
+    monkeypatch.setattr("compute_economics.ui.decision.st.html", captured.append)
+    cost_comparison(
+        [
+            policy("on_demand", "conditional", 40_000, 0),
+            policy("commit", "ineligible", 20_000, 1),
+            policy("own", "ineligible", -60_000, 1),
+            policy("own", "conditional", -40_000, 2),
+        ]
+    )
+    (chart,) = captured
+    assert chart.count('class="cost-track"') == 2
+    assert "-$40K" in chart and "--zero:50.0000%" in chart
+    assert "Does not meet workload or cash requirements" in chart
+    assert "$20K" not in chart and "-$60K" not in chart

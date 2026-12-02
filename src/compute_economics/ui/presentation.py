@@ -9,7 +9,7 @@ import streamlit as st
 from compute_economics.reporting import MISSING_EVIDENCE as ENGINE_LIMITATIONS
 
 B300_LIMITATION = (
-    "Public B300 on-demand pricing is unavailable in the frozen source snapshot; "
+    "The September 27, 2026 snapshot has no published B300 on-demand price; "
     "spot pricing is not modeled."
 )
 MISSING_EVIDENCE = [

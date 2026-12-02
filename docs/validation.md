@@ -93,3 +93,26 @@ The [public application](https://ai-compute-economics-ln4kzm3c2kn74qbpntdomz.str
 October 3, 2026, local Python 3.12: **126 tests passed, zero failures/errors/skips**, including 17 application tests. Formatting, lint, dependency consistency, frozen source integrity, offline catalog construction, repository review, all 60 fixture/replay comparisons, deterministic-reduction decision equivalence and the network-blocked production entrypoint smoke test passed. All 96 protected engine, data, scenario, example, fixture and dependency files were byte-identical to the pre-polish baseline.
 
 The four views and three presets were inspected at 1440 × 1000. Missing B300 pricing, invalid-input retention, JSON import/replay and all seven downloads passed. The downloaded audit ZIP matched all nine non-envelope example files byte for byte; the scenario envelope matched apart from its declared creation timestamp. Copy and table formatting changed only presentation. An earlier isolated application-test run encountered three timeouts; those cases and the subsequent complete suite passed without changing application code or timeout limits.
+
+## December 2026 application release validation
+
+The three historical fixtures and their audit exports pass offline replay. A separate scalar calculation checked 195 policy records and 7,020 monthly ledger rows. It independently reproduced the credit coverage results of 1.31×, 0.96× and 0.72× and the joint downside debt cap of $826,942.88. The release suite passed 150 tests, including checks that the overview bars use feasible costs and that switching pricing preserves the other scenario assumptions.
+
+### Before and after performance
+
+Desktop Chromium at 1,440 pixels on the same local host, real Streamlit servers and the same historical stable-demand scenario. Times include rendering and WebSocket transport. Fresh page timing starts at navigation and ends when the headline and first cost metric are visible.
+
+| Interaction | Original | Revised |
+|---|---:|---:|
+| First page on a fresh local process | 12.10 s | 2.47 s |
+| Median warm navigation to headline | 12.09 s | 0.89 s |
+| Switch to the costs view | 0.62 s | 1.46 s |
+| Update demand from 1.00× to 1.25× | 10.33 s | 0.36 s |
+| Apply archived list price from the overview | — | 0.48 s |
+| Optional full 400-point risk grid | Prepared before results | 5.93 s |
+
+The initial path computes headline policy records only. Cost ledgers build for the inspected strategy. The 400-point grid and full export require explicit requests. Profiling identified repeated cost-category aggregation and equality checks inside grids. The optimization leaves the full audit records and frozen output hashes intact.
+
+The release rendered at 1,440, 1,024, 768 and 390 actual CSS pixels with no page-level horizontal overflow. The 390-pixel test also navigated to the financing view. The desktop tests changed demand, reset the historical case, loaded and restored rental prices from both the overview and data views, rendered the decision grid and downloaded the audit ZIP. [Mobile overview screenshot](assets/overview-mobile.webp).
+
+A fresh AppTest process used 227.4 MiB peak RSS before and 172.0 MiB after through initial rendering, separate from the browser. This is a single-session local measurement.

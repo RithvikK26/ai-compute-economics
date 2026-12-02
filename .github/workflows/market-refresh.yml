@@ -1,0 +1,69 @@
+name: Verify market prices
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/market-refresh.yml
+      - scripts/refresh_market.py
+      - src/compute_economics/market.py
+  schedule:
+    - cron: '26 14 * * 1,3,5'
+  workflow_dispatch:
+    inputs:
+      approve_large_move:
+        description: Operator independently corroborated a move exceeding 25%
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: production-market-refresh
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Retrieve and validate direct vendor data
+        id: refresh
+        continue-on-error: true
+        env:
+          PYTHONPATH: src
+          APPROVE_LARGE_MOVE: ${{ inputs.approve_large_move || false }}
+        run: |
+          if [[ "$APPROVE_LARGE_MOVE" == true ]]; then
+            python scripts/refresh_market.py --approve-change
+          else
+            python scripts/refresh_market.py
+          fi
+      - name: Publish changes and source-status transitions
+        env:
+          OUTCOME: ${{ steps.refresh.outcome }}
+        run: |
+          if [[ "$OUTCOME" == success ]]; then
+            printf 'verified\n' > data/market/status
+          else
+            printf 'failed\n' > data/market/status
+          fi
+          git add data/market
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Verify CoreWeave list-price snapshot'
+          git push origin HEAD:main
+      - name: Report failed source check
+        if: steps.refresh.outcome != 'success'
+        run: exit 1

@@ -74,3 +74,39 @@ def policy_picker(bundle, key):
         format_func=policy_label,
         key=key,
     )
+
+
+def compact_dollars(value):
+    if value is None:
+        return "Unavailable"
+    sign = "-" if value < 0 else ""
+    value = abs(value)
+    if value >= 1_000_000:
+        return f"{sign}${value / 1_000_000:,.2f}M"
+    if value >= 1_000:
+        thousands = f"{value / 1_000:,.1f}".removesuffix(".0")
+        return f"{sign}${thousands}K"
+    return f"{sign}${value:,.2f}"
+
+
+def markdown_dollars(value):
+    return compact_dollars(value).replace("$", r"\$")
+
+
+def best_by_family(policies):
+    families = (
+        ("on_demand", "Rent as needed"),
+        ("commit", "Reserve capacity"),
+        ("own", "Own equipment"),
+    )
+    for key, name in families:
+        candidates = [p for p in policies if p["family"] == key]
+        ranked = sorted(
+            candidates,
+            key=lambda p: (
+                p["status"] != "conditional",
+                p["pv_cost_usd"] is None,
+                p["pv_cost_usd"] or 0,
+            ),
+        )
+        yield name, ranked[0] if ranked else None

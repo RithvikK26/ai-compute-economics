@@ -1,50 +1,102 @@
+"""Cash needs and comparable pricing under the active scenario."""
+
+import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
-from compute_economics.ui.charts import cash_chart, cost_chart, policy_label
-from compute_economics.ui.common import dollars, policy_picker, show_chart
+from compute_economics.ui.charts import finish, policy_label
+from compute_economics.ui.common import (
+    best_by_family,
+    compact_dollars,
+    markdown_dollars,
+    policy_picker,
+    show_chart,
+)
 from compute_economics.ui.controls import economics_form
 from compute_economics.ui.presentation import display_table
 
 
 def render(bundle):
-    st.header("What must be funded, and when")
+    st.header("Compare costs and cash needs")
+    rows = [
+        {
+            "Strategy": policy_label(p["policy_id"]),
+            "Cost in today's dollars": compact_dollars(p["pv_cost_usd"]),
+            "Upfront cash": compact_dollars(p["upfront_usd"]),
+            "Workload served": "No demand"
+            if p["service_fraction"] is None
+            else f"{p['service_fraction']:.1%}",
+            "Status": {
+                "conditional": "Meets requirements",
+                "ineligible": "Does not meet requirements",
+                "unavailable": "Unavailable",
+            }[p["status"]],
+        }
+        for _, p in best_by_family(bundle.analysis["policies"])
+        if p
+    ]
+    st.dataframe(rows, hide_index=True)
     selected = policy_picker(bundle, "economics_policy")
-    result = next(p for p in bundle.analysis["policies"] if p["policy_id"] == selected)
+    result = bundle.ledger(selected)
     cols = st.columns(3)
-    cols[0].metric("Undiscounted TCO", dollars(result["tco_usd"]))
-    cols[1].metric("Upfront cash", dollars(result["upfront_usd"]))
-    cols[2].metric("Nominal commitment obligation", dollars(result["obligation_usd"]))
-    frame = bundle.table("monthly_ledger.csv")
-    if frame.empty or not (frame.policy_id == selected).any():
-        st.warning("Ledger unavailable for this policy: " + "; ".join(result["warnings"]))
+    cols[0].metric("Total cost before discounting", compact_dollars(result.tco_usd))
+    cols[1].metric("Upfront cash", compact_dollars(result.upfront_usd))
+    cols[2].metric("Total contractual commitment", compact_dollars(result.obligation_usd))
+    if not result.monthly_ledger:
+        st.warning("Monthly costs are unavailable for this strategy. " + " ".join(result.warnings))
     else:
-        selected_frame = frame[frame.policy_id == selected]
-        show_chart(cash_chart(selected_frame), "cashflow")
+        frame = pd.DataFrame(result.monthly_ledger)
+        monthly = frame.iloc[1:].copy()
+        recurring = monthly.cash_usd - monthly.get("residual_usd", 0) - monthly.get("exit_usd", 0)
         st.caption(
-            "Month 0 is upfront. Operating payments occur at month end; terminal sale proceeds are negative cash flow. No depreciation, debt interest or tax expense is added."
+            f"Upfront cash is separate from the monthly chart. Net proceeds from equipment "
+            f"at exit are {markdown_dollars(-float(monthly.get('residual_usd', pd.Series(dtype=float)).sum()) - float(monthly.get('exit_usd', pd.Series(dtype=float)).sum()))}."
         )
-        comparison = st.multiselect(
-            "Compare cost composition",
-            [p["policy_id"] for p in bundle.analysis["policies"]],
-            default=list(dict.fromkeys([selected, "on_demand:0"])),
-            format_func=policy_label,
-            key="cost_comparison",
-        )
-        show_chart(
-            cost_chart([p for p in bundle.analysis["policies"] if p["policy_id"] in comparison]),
-            "cost_components",
-        )
-        with st.expander("Monthly and annual ledgers"):
-            display_table(selected_frame)
-            annual = bundle.table("annual_costs.csv")
-            display_table(annual[annual.policy_id == selected])
-            st.caption(
-                "Annual operating cash is separate from total cash. Year one includes time-zero investment. Complete ledgers for every policy are available under Export current run."
+        chart = go.Figure(
+            go.Scatter(
+                x=monthly.period,
+                y=recurring,
+                mode="lines",
+                line={"color": "#087F72"},
+                name="Monthly operating cash",
             )
-    unit = result["levelized_usd_million_tokens"]
-    st.caption(
-        "Levelized cost per million output tokens for the specified input/output workload: "
-        + ("undefined / unavailable" if unit is None else f"${unit:.6f}")
-        + ". Not a universal token price."
-    )
+        )
+        show_chart(finish(chart, "Recurring monthly cash outflows", "Month", "USD", 330), "monthly")
+        if st.toggle("Show cumulative cash and cost components"):
+            cumulative = go.Figure(
+                go.Scatter(x=frame.period, y=frame.cash_usd.cumsum(), line={"color": "#41658A"})
+            )
+            show_chart(
+                finish(cumulative, "Cumulative cash outflow", "Month", "USD", 300), "cumulative"
+            )
+            components = sorted(
+                ((k, v) for k, v in result.category_pv_usd.items() if v),
+                key=lambda kv: abs(kv[1]),
+                reverse=True,
+            )
+            bars = go.Figure(
+                go.Bar(
+                    x=[v for _, v in components][::-1],
+                    y=[k.replace("_", " ").title() for k, _ in components][::-1],
+                    orientation="h",
+                    marker_color="#087F72",
+                )
+            )
+            show_chart(
+                finish(bars, "Components of present-value cost", "USD", "", 350), "components"
+            )
+            st.dataframe(
+                [
+                    {"Cost component": k.replace("_", " ").title(), "Present value ($)": v}
+                    for k, v in components
+                ],
+                hide_index=True,
+            )
+        if st.toggle("Show detailed monthly ledger"):
+            display_table(frame)
+    unit = result.levelized_usd_million_tokens
+    if unit is not None:
+        st.caption(
+            f"Discounted cost per million output tokens delivered is {unit:.3g} USD for this workload."
+        )
     economics_form(bundle)

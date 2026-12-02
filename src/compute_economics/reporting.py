@@ -9,6 +9,7 @@ from pathlib import Path
 
 from compute_economics.catalog import aggregate_ledger
 from compute_economics.economics import evaluate_policy
+from compute_economics.market import load_snapshot
 from compute_economics.scenarios import decision_analysis
 from compute_economics.schemas import Evidence, Policy, RunInput
 from compute_economics.validation import read_table, validate_data, validate_run
@@ -18,7 +19,7 @@ MAX_JSON_BYTES = 1_000_000
 MISSING_EVIDENCE = [
     "Measured production throughput, wall power and workload quality on the exact rented/purchased system are unavailable; the transfer factor is assumed.",
     "Complete purchase, colocation and commitment quotes, deployment dates and actual inventory are unavailable. Cost and capacity defaults are hypothetical.",
-    "B300 on-demand price is unavailable (contact sales). Its benchmark is a performance reference, not an eligible zero-priced alternative.",
+    "B300 on-demand price is missing from the September 27, 2026 snapshot (contact sales at collection). Its benchmark does not imply a zero-priced offer.",
     "B300 memory descriptions differ by configuration/provider; preserve raw values until exact-SKU memory is verified.",
     "Real demand distribution, usable life and residual proceeds need validation. No publicly audited matching ownership-versus-rental case validates the full TCO model.",
 ]
@@ -76,6 +77,16 @@ def apply_overrides(run: RunInput) -> RunInput:
     values = run.model_dump(mode="json")
     values["performance_tokens_s"] = run.workload.performance_tokens_s
     for key, parent in base.items():
+        # Alternate published benchmarks have their own frozen evidence. B300 pricing
+        # has separate, validated lineage to the B300 offer instead of the B200 default.
+        if (
+            key == "performance_tokens_s"
+            and run.workload.measurement_kind == "benchmark_measurement"
+        ) or (
+            key == "od_price_usd"
+            and (run.configuration_id == "cw-b300-8" or "market_price" in run.comparison_filters)
+        ):
+            continue
         if key not in values or values[key] == parent.value:
             continue
         value = values[key]
@@ -139,7 +150,17 @@ def validate_admission(run: RunInput, data: Path):
             or not set(override.parent_input_ids) <= parent_ids
         ):
             raise ValueError("Invalid override lineage")
-    if run.configuration_id == "cw-b300-8" and run.od_price_usd is not None:
+    receipt = run.comparison_filters.get("market_price")
+    if receipt:
+        try:
+            _, market = load_snapshot(data / "market", receipt)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "Pricing observation missing or invalid for this saved scenario"
+            ) from exc
+        if market["prices"].get(run.configuration_id) != run.od_price_usd:
+            raise ValueError("Rental rate does not match the selected list-price observation")
+    if run.configuration_id == "cw-b300-8" and run.od_price_usd is not None and not receipt:
         if not any(
             "offer:cw-b300-8-na-od" in e.parent_input_ids
             and e.value == run.od_price_usd
@@ -259,6 +280,20 @@ def render_memo(run: RunInput, analysis: dict, selected_result=None) -> str:
     comparison = analysis["comparison"]
     risk = analysis["fixed_policy_demand_stress"]
     sens = analysis["sensitivities"]
+    reference_label, evidence_note = {
+        "benchmark_measurement": (
+            "Published reference",
+            "These are distinct assumptions, not production measurements.",
+        ),
+        "user_measurement": (
+            "User-supplied measurement",
+            "Transfer and availability are separate assumptions. The supplied measurement is unverified.",
+        ),
+        "hypothetical": (
+            "Hypothetical throughput",
+            "Throughput, transfer and availability are scenario assumptions.",
+        ),
+    }[run.workload.measurement_kind]
     lines = [
         "# Conditional sourcing decision frontier",
         "",
@@ -268,7 +303,7 @@ def render_memo(run: RunInput, analysis: dict, selected_result=None) -> str:
         f"Run `{digest(run.model_dump(mode='json'))}` · model {run.model_version} · snapshot {run.data_snapshot_id} · evidence review as of {run.analysis_as_of.isoformat()}.",
         "",
         f"Workload: **{safe_text(run.workload.model)} / MLPerf {run.workload.release} / Offline**. Quality: {safe_text(run.workload.quality)}. Dataset: {safe_text(run.workload.dataset)}.",
-        f"Published reference: {run.workload.performance_tokens_s if run.workload.performance_tokens_s is not None else 'unavailable'} output tokens/s per complete node. Baseline transfer {run.transfer_fraction:.0%}; rental transfer {run.od_transfer_fraction:.0%}; productive availability {run.availability_fraction:.0%}/{run.od_availability_fraction:.0%}. These are distinct assumptions, not production measurements.",
+        f"{reference_label}: {run.workload.performance_tokens_s if run.workload.performance_tokens_s is not None else 'unavailable'} output tokens/s per complete node. Baseline transfer {run.transfer_fraction:.0%}; rental transfer {run.od_transfer_fraction:.0%}; productive availability {run.availability_fraction:.0%}/{run.od_availability_fraction:.0%}. {evidence_note}",
         "",
         "## Decision frontier and reversals",
         "",
@@ -285,7 +320,7 @@ def render_memo(run: RunInput, analysis: dict, selected_result=None) -> str:
         )
     lines += [
         "",
-        "These are published system benchmarks with distinct workload quality requirements. B300 lacks a rental price; no financial ranking or cloud/owned equivalence is inferred from this table.",
+        "These are published system benchmarks with distinct workload quality requirements. The September 27, 2026 snapshot has no B300 rental price. The table establishes benchmark performance only.",
     ]
     for name, frontier in analysis["frontier"].items():
         lines += ["", f"**{name.replace('_', ' ')}** — {frontier['status']}."]
@@ -392,8 +427,11 @@ def render_memo(run: RunInput, analysis: dict, selected_result=None) -> str:
     return "\n".join(lines)
 
 
-def export_run(run: RunInput, output: Path, *, expected_output_sha256: str | None = None):
-    analysis = decision_analysis(run)
+def export_run(
+    run: RunInput, output: Path, *, expected_output_sha256: str | None = None, analysis=None
+):
+    if analysis is None:
+        analysis = decision_analysis(run)
     output_hash = digest(analysis)
     if expected_output_sha256 and expected_output_sha256 != output_hash:
         raise ValueError("Reproduction failed: output hash mismatch")
@@ -407,8 +445,9 @@ def export_run(run: RunInput, output: Path, *, expected_output_sha256: str | Non
         None,
     )
     # Export complete ledgers for every evaluated policy, not only the winner.
+    demand = build_demand(run)
     detailed = [
-        evaluate_policy(run, Policy(family=p["family"], nodes=p["nodes"]), build_demand(run))
+        evaluate_policy(run, Policy(family=p["family"], nodes=p["nodes"]), demand)
         for p in analysis["policies"]
     ]
     selected_result = next(
