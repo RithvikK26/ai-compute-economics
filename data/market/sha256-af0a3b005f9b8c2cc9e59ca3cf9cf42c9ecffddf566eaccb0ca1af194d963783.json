@@ -1,0 +1,14 @@
+{
+  "currency": "USD",
+  "format": 1,
+  "observed_at_utc": "2026-12-18T19:09:13+00:00",
+  "prices": {
+    "cw-b200-8": 115.04,
+    "cw-b300-8": 150.4
+  },
+  "product": "on-demand instance",
+  "region": "Not specified on the provider pricing page",
+  "source": "https://www.coreweave.com/pricing",
+  "source_sha256": "0c50692743b9b18974fc69fef6119f093116d61adcbb6f826da59a490abe6d82",
+  "unit": "USD per eight-GPU node-hour"
+}
